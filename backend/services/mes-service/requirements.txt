@@ -1,0 +1,7 @@
+Flask
+supabase
+python-dotenv
+gunicorn
+requests
+flask-cors
+PyJWT

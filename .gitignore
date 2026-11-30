@@ -1,0 +1,20 @@
+# Ambiente e segredos
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Node / Front-end (Grupo 4)
+node_modules/
+dist/
+.next/
+
+# Sistema / Editor
+.DS_Store
+Thumbs.db
+.vscode/
