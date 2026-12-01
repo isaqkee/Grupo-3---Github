@@ -1,220 +1,272 @@
 import json
+import os
 import time
-from flask import Flask, jsonify, request, Response, stream_with_context
+
+from flask import Flask, Response, jsonify, request, stream_with_context
+from flask_cors import CORS
+
 from db_connection import (
-    get_active_production_orders,
-    get_latest_oee_metrics,
-    update_piece_status,
-    increment_active_order,
-    insert_telemetry_log,
-    get_telemetry_history,
-    insert_piece_traceability,
-    get_traceability_by_qrcode,
     calculate_oee_window,
     create_production_order,
-    update_production_order_status,
+    get_active_production_orders,
     get_inventory_stock,
-    process_expedition_and_deduct_stock
+    get_latest_oee_metrics,
+    get_telemetry_history,
+    get_traceability_by_qrcode,
+    increment_active_order,
+    insert_piece_traceability,
+    insert_telemetry_log,
+    process_expedition_and_deduct_stock,
+    update_piece_status,
+    update_production_order_status,
 )
 
 app = Flask(__name__)
+CORS(app)
+
+ALLOWED_ORDER_STATUSES = {
+    "PENDING",
+    "IN_PROGRESS",
+    "COMPLETED",
+    "CANCELLED",
+    "FAILED",
+    "RUNNING",
+    "ACTIVE",
+}
+
+LEGACY_PIECE_STATUS_MAP = {
+    "APROVADA": "INSPECTED_OK",
+    "OK": "INSPECTED_OK",
+    "PASS": "INSPECTED_OK",
+    "REPROVADA": "INSPECTED_NOK",
+    "NOK": "INSPECTED_NOK",
+    "FAIL": "INSPECTED_NOK",
+}
+
 
 # ==========================================
-# ROTAS DA API - SPRINT 1 & 2 (LEGADO ATIVO)
+# HEALTH CHECK & LEGACY ROUTES (SPRINT 1 & 2)
 # ==========================================
 
-@app.route('/', methods=['GET'])
+@app.route("/", methods=["GET"])
 def index():
-    """Rota de boas-vindas / Health check."""
-    return jsonify({
-        "status": "online",
-        "microsservico": "API MES - Grupo 3",
-        "endpoints_disponiveis": [
-            "/api/ordens (GET)",
-            "/api/oee (GET)",
-            "/api/rastreabilidade (POST)",
-            "/api/iot/telemetry (POST)",
-            "/api/iot/telemetry/history (GET)",
-            "/api/mes/traceability (GET, POST)",
-            "/api/mes/oee (GET)",
-            "/api/v1/mes/oee/dashboard (GET)",
-            "/api/mes/oee/stream (GET - SSE)",
-            "/api/v1/mes/orders (POST)",
-            "/api/v1/mes/orders/<id>/status (PATCH)",
-            "/api/v1/mes/inventory (GET)",
-            "/api/v1/mes/expedition (POST)"
-        ]
-    }), 200
+    """Welcome / Health check route."""
+    return jsonify(
+        {
+            "status": "online",
+            "service": "MES API - Group 3",
+            "endpoints": [
+                "/api/ordens (GET)",
+                "/api/oee (GET)",
+                "/api/rastreabilidade (POST)",
+                "/api/iot/telemetry (POST)",
+                "/api/iot/telemetry/history (GET)",
+                "/api/mes/traceability (GET, POST)",
+                "/api/mes/oee (GET)",
+                "/api/v1/mes/oee/dashboard (GET)",
+                "/api/mes/oee/stream (GET - SSE)",
+                "/api/v1/mes/orders (POST)",
+                "/api/v1/mes/orders/<order_id>/status (PATCH)",
+                "/api/v1/mes/inventory (GET)",
+                "/api/v1/mes/expedition (POST)",
+            ],
+        }
+    ), 200
 
 
-@app.route('/api/oee', methods=['GET'])
+@app.route("/api/oee", methods=["GET"])
 def api_get_oee():
-    """Retorna os dados do OEE para o Dashboard (Grupo 4)."""
+    """Return the latest persisted OEE metrics for the dashboard."""
     oee_data = get_latest_oee_metrics()
-
     if oee_data:
         return jsonify(oee_data), 200
-    return jsonify({"erro": "Nenhum dado de OEE encontrado ou falha na base de dados."}), 503
+    return jsonify({"error": "No OEE data found or database unavailable."}), 503
 
 
-@app.route('/api/ordens', methods=['GET'])
-def api_get_ordens():
-    """Retorna a lista de Ordens de Produção ativas."""
+@app.route("/api/ordens", methods=["GET"])
+def api_get_orders():
+    """Return all currently IN_PROGRESS production orders."""
     orders = get_active_production_orders()
-    return jsonify({"ordens_ativas": orders, "total": len(orders)}), 200
+    return jsonify({"active_orders": orders, "total": len(orders)}), 200
 
 
-@app.route('/api/rastreabilidade', methods=['POST'])
-def api_atualizar_peca():
-    """
-    Recebe um sinal do Cobot/Câmara (Grupo 2) para atualizar o estado da peça (Sprint 2).
-    """
-    dados = request.get_json(silent=True)
+@app.route("/api/rastreabilidade", methods=["POST"])
+def api_update_piece():
+    """Receive a Cobot/Camera signal to update piece status (legacy Sprint 2 route)."""
+    payload = request.get_json(silent=True) or {}
+    qr_code = payload.get("qr_code") or payload.get("qrCode")
+    station = (
+        payload.get("current_station")
+        or payload.get("station")
+        or payload.get("estacao")
+    )
+    raw_status = payload.get("status")
 
-    if not dados or not all(k in dados for k in ("qr_code", "estacao", "status")):
-        return jsonify({"erro": "Dados incompletos. Envie qr_code, estacao e status."}), 400
+    if not qr_code or not station or not raw_status:
+        return jsonify(
+            {"error": "Incomplete payload. Provide qr_code, station, and status."}
+        ), 400
 
-    sucesso = update_piece_status(dados["qr_code"], dados["estacao"], dados["status"])
+    normalized_status = str(raw_status).strip().upper()
+    mapped_status = LEGACY_PIECE_STATUS_MAP.get(normalized_status, normalized_status)
 
-    if sucesso:
-        if str(dados.get("status", "")).upper() == "APROVADA":
-            increment_active_order()
+    success = update_piece_status(qr_code, station, mapped_status)
+    if success:
+        if mapped_status == "INSPECTED_OK":
+            increment_active_order(defective=False)
+        elif mapped_status == "INSPECTED_NOK":
+            increment_active_order(defective=True)
 
-        return jsonify({"mensagem": f"Peça {dados['qr_code']} processada e produção atualizada!"}), 200
+        return jsonify(
+            {
+                "message": f"Piece {qr_code} processed and production updated.",
+                "status": mapped_status,
+            }
+        ), 200
 
-    return jsonify({"erro": "Falha ao atualizar a peça na base de dados."}), 500
+    return jsonify({"error": "Failed to update piece in database."}), 500
 
 
 # ==========================================
-# SPRINT 3 - TELEMETRIA (IOT-SERVICE)
+# SPRINT 3 - TELEMETRY (IOT-SERVICE)
 # ==========================================
 
-@app.route('/api/iot/telemetry', methods=['POST'])
+@app.route("/api/iot/telemetry", methods=["POST"])
 def ingest_telemetry():
-    """Persiste o envelope JSON de telemetria (G1) em telemetry_logs."""
-    dados = request.get_json(silent=True)
-    if not dados:
-        return jsonify({"erro": "Payload JSON inválido ou vazio."}), 400
+    """Persist PLC telemetry JSON payload into telemetry_logs."""
+    payload = request.get_json(silent=True)
+    if not payload:
+        return jsonify({"error": "Invalid or empty JSON payload."}), 400
 
-    sucesso = insert_telemetry_log(dados)
-    if sucesso:
-        return jsonify({"mensagem": "Telemetria persistida com sucesso."}), 201
-    return jsonify({"erro": "Falha ao persistir telemetria na base de dados."}), 500
+    success = insert_telemetry_log(payload)
+    if success:
+        return jsonify({"message": "Telemetry persisted successfully."}), 201
+    return jsonify({"error": "Failed to persist telemetry in database."}), 500
 
 
-@app.route('/api/iot/telemetry/history', methods=['GET'])
+@app.route("/api/iot/telemetry/history", methods=["GET"])
 def telemetry_history():
-    """Consulta o histórico de telemetria com janela temporal e paginação."""
+    """Query telemetry history using a time window and pagination."""
     try:
-        minutes = int(request.args.get('minutes', 60))
-        limit = min(int(request.args.get('limit', 100)), 500)
-        offset = int(request.args.get('offset', 0))
+        minutes = max(1, int(request.args.get("minutes", 60)))
+        limit = max(1, min(int(request.args.get("limit", 100)), 500))
+        offset = max(0, int(request.args.get("offset", 0)))
     except ValueError:
-        return jsonify({"erro": "Parâmetros minutes, limit e offset devem ser inteiros."}), 400
+        return jsonify(
+            {"error": "Parameters minutes, limit, and offset must be integers."}
+        ), 400
 
-    registros = get_telemetry_history(minutes=minutes, limit=limit, offset=offset)
-    return jsonify({
-        "janela_minutos": minutes,
-        "limit": limit,
-        "offset": offset,
-        "total_retornado": len(registros),
-        "dados": registros
-    }), 200
+    records = get_telemetry_history(minutes=minutes, limit=limit, offset=offset)
+    return jsonify(
+        {
+            "window_minutes": minutes,
+            "limit": limit,
+            "offset": offset,
+            "total_returned": len(records),
+            "data": records,
+        }
+    ), 200
 
 
 # ==========================================
-# SPRINT 3 - RASTREABILIDADE ÚNICA (COBOT G2)
+# SPRINT 3 - UNIQUE TRACEABILITY (COBOT G2)
 # ==========================================
 
-@app.route('/api/mes/traceability', methods=['POST'])
+@app.route("/api/mes/traceability", methods=["POST"])
 def create_traceability():
-    """Regista eventos de inspeção do cobot garantindo unicidade por correlation_id."""
-    dados = request.get_json(silent=True)
-    if not dados:
-        return jsonify({"erro": "Payload JSON inválido ou vazio."}), 400
+    """Record cobot inspection events enforcing uniqueness via correlation_id."""
+    payload = request.get_json(silent=True)
+    if not payload:
+        return jsonify({"error": "Invalid or empty JSON payload."}), 400
 
-    qr_code = dados.get("qrCode") or dados.get("qr_code")
-    if not dados.get("correlation_id") or not qr_code or not dados.get("resultado"):
-        return jsonify({
-            "erro": "Campos obrigatórios: correlation_id, qrCode (ou qr_code) e resultado."
-        }), 400
+    correlation_id = payload.get("correlation_id") or payload.get("correlationId")
+    qr_code = payload.get("qr_code") or payload.get("qrCode")
+    inspection_result = payload.get("inspection_result") or payload.get("resultado")
 
-    status_op, detalhe = insert_piece_traceability(dados)
+    if not correlation_id or not qr_code or not inspection_result:
+        return jsonify(
+            {
+                "error": (
+                    "Required fields: correlation_id, qr_code (or qrCode), "
+                    "and inspection_result (or resultado)."
+                )
+            }
+        ), 400
+
+    status_op, detail = insert_piece_traceability(payload)
     if status_op == "OK":
-        return jsonify({"mensagem": "Evento de rastreabilidade registado.", "registro": detalhe}), 201
+        return jsonify(
+            {"message": "Traceability event recorded.", "record": detail}
+        ), 201
     if status_op == "DUPLICATE":
-        return jsonify({"erro": detalhe}), 409
-    return jsonify({"erro": "Falha ao gravar rastreabilidade.", "detalhe": detalhe}), 500
+        return jsonify({"error": detail}), 409
+    return jsonify({"error": "Failed to record traceability.", "detail": detail}), 500
 
 
-@app.route('/api/mes/traceability', methods=['GET'])
+@app.route("/api/mes/traceability", methods=["GET"])
 def list_traceability():
-    """Consulta o histórico de rastreabilidade pelo código QR da peça."""
-    qr_code = request.args.get('qrCode') or request.args.get('qr_code')
+    """Query traceability history by piece QR code."""
+    qr_code = request.args.get("qr_code") or request.args.get("qrCode")
     if not qr_code:
-        return jsonify({"erro": "Informe o parâmetro qrCode na consulta."}), 400
+        return jsonify({"error": "Query parameter qr_code (or qrCode) is required."}), 400
 
-    eventos = get_traceability_by_qrcode(qr_code)
-    return jsonify({
-        "qrCode": qr_code,
-        "total": len(eventos),
-        "eventos": eventos
-    }), 200
+    events = get_traceability_by_qrcode(qr_code)
+    return jsonify({"qr_code": qr_code, "total": len(events), "events": events}), 200
 
 
 # ==========================================
-# SPRINT 3 - MOTOR DE OEE (REST + SSE)
+# SPRINT 3 - OEE ENGINE (REST + SSE)
 # ==========================================
 
-@app.route('/api/mes/oee', methods=['GET'])
-@app.route('/api/v1/mes/oee/dashboard', methods=['GET'])
+@app.route("/api/mes/oee", methods=["GET"])
+@app.route("/api/v1/mes/oee/dashboard", methods=["GET"])
 def api_mes_oee_realtime():
-    """Retorna o OEE calculado em janela deslizante (padrão 5 min) e permite gravar histórico."""
+    """Return rolling-window OEE (default 5 min) with optional history persistence."""
     try:
-        window = int(request.args.get('window', 5))
+        window = max(1, int(request.args.get("window", 5)))
     except ValueError:
-        return jsonify({"erro": "Parâmetro window deve ser inteiro (minutos)."}), 400
+        return jsonify({"error": "Parameter window must be an integer (minutes)."}), 400
 
-    persist = str(request.args.get('persist', 'false')).lower() == 'true'
-    resultado = calculate_oee_window(window_minutes=window, persist=persist)
+    persist = str(request.args.get("persist", "false")).lower() == "true"
+    result = calculate_oee_window(window_minutes=window, persist=persist)
 
-    if resultado is None:
-        return jsonify({"erro": "Falha ao calcular OEE na base de dados."}), 500
-    return jsonify(resultado), 200
+    if result is None:
+        return jsonify({"error": "Failed to calculate OEE from database."}), 500
+    return jsonify(result), 200
 
 
-@app.route('/api/mes/oee/stream', methods=['GET'])
+@app.route("/api/mes/oee/stream", methods=["GET"])
 def api_mes_oee_stream():
     """
-    Endpoint SSE (text/event-stream):
-    - Publica OEE recalculado a cada 5s
-    - Envia heartbeat a cada 15s
+    SSE endpoint (text/event-stream):
+    - Publishes recalculated OEE every 5 seconds
+    - Sends heartbeat comment every 15 seconds
     """
     try:
-        window = int(request.args.get('window', 5))
+        window = max(1, int(request.args.get("window", 5)))
     except ValueError:
         window = 5
 
     @stream_with_context
     def event_generator():
-        ciclo = 0
+        cycle = 0
         try:
             while True:
-                ciclo += 1
-                dados_oee = calculate_oee_window(window_minutes=window, persist=False)
+                cycle += 1
+                oee_data = calculate_oee_window(window_minutes=window, persist=False)
 
-                if dados_oee:
-                    evento = {
-                        "timestamp": dados_oee["timestamp"],
-                        "disponibilidade": dados_oee["disponibilidade"],
-                        "performance": dados_oee["performance"],
-                        "qualidade": dados_oee["qualidade"],
-                        "oee": dados_oee["oee"],
-                        "janela": dados_oee["janela"]
+                if oee_data:
+                    event_payload = {
+                        "timestamp": oee_data["timestamp"],
+                        "availability": oee_data["availability"],
+                        "performance": oee_data["performance"],
+                        "quality": oee_data["quality"],
+                        "oee": oee_data["oee"],
+                        "window": oee_data["window"],
                     }
-                    yield f"event: oee\ndata: {json.dumps(evento)}\n\n"
+                    yield f"event: oee\ndata: {json.dumps(event_payload)}\n\n"
 
-                if ciclo % 3 == 0:
+                if cycle % 3 == 0:
                     yield ": heartbeat\n\n"
 
                 time.sleep(5)
@@ -225,82 +277,113 @@ def api_mes_oee_stream():
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
         "Connection": "keep-alive",
-        "X-Accel-Buffering": "no"
+        "X-Accel-Buffering": "no",
     }
     return Response(event_generator(), headers=headers)
 
 
 # ==========================================
-# SPRINT 3 - GESTÃO DE OPS E STOCK
+# SPRINT 3 - PRODUCTION ORDERS & INVENTORY
 # ==========================================
 
-@app.route('/api/v1/mes/orders', methods=['POST'])
+@app.route("/api/v1/mes/orders", methods=["POST"])
 def api_create_order():
-    """Cria uma nova Ordem de Produção com estado inicial PENDING."""
-    dados = request.get_json(silent=True)
-    if not dados or not dados.get("produto"):
-        return jsonify({"erro": "Informe pelo menos o campo 'produto'."}), 400
+    """Create a new Production Order with initial status PENDING."""
+    payload = request.get_json(silent=True) or {}
+    product_type = payload.get("product_type") or payload.get("produto")
 
-    quantidade_meta = dados.get("quantidade_meta", 10)
-    ordem, erro = create_production_order(dados["produto"], quantidade_meta)
+    if not product_type:
+        return jsonify({"error": "Field 'product_type' is required."}), 400
 
-    if erro:
-        return jsonify({"erro": "Falha ao criar OP.", "detalhe": erro}), 500
-    return jsonify({"mensagem": "Ordem de produção criada.", "ordem": ordem}), 201
+    raw_qty = payload.get("quantity_requested", payload.get("quantidade_meta", 10))
+    try:
+        quantity_requested = int(raw_qty)
+        if quantity_requested <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return jsonify({"error": "'quantity_requested' must be a positive integer."}), 400
+
+    order_id = payload.get("id") or payload.get("order_id")
+    order, error = create_production_order(
+        product_type=product_type,
+        quantity_requested=quantity_requested,
+        order_id=order_id,
+    )
+
+    if error:
+        return jsonify({"error": "Failed to create production order.", "detail": error}), 500
+    return jsonify({"message": "Production order created.", "order": order}), 201
 
 
-@app.route('/api/v1/mes/orders/<int:order_id>/status', methods=['PATCH'])
+@app.route("/api/v1/mes/orders/<string:order_id>/status", methods=["PATCH"])
 def api_update_order_status(order_id):
-    """Avança o estado da OP: PENDING -> RUNNING -> COMPLETED."""
-    dados = request.get_json(silent=True)
-    if not dados or not dados.get("status"):
-        return jsonify({"erro": "Informe o campo 'status'."}), 400
+    """Transition order status: PENDING -> IN_PROGRESS -> COMPLETED."""
+    payload = request.get_json(silent=True) or {}
+    if not payload.get("status"):
+        return jsonify({"error": "Field 'status' is required."}), 400
 
-    novo_status = str(dados["status"]).upper()
-    if novo_status not in ("PENDING", "RUNNING", "COMPLETED", "ACTIVE"):
-        return jsonify({"erro": "Estado permitido: PENDING, RUNNING, COMPLETED ou ACTIVE."}), 400
+    new_status = str(payload["status"]).strip().upper()
+    if new_status not in ALLOWED_ORDER_STATUSES:
+        return jsonify(
+            {
+                "error": (
+                    "Allowed statuses: PENDING, IN_PROGRESS, COMPLETED, "
+                    "CANCELLED, FAILED (aliases: RUNNING, ACTIVE)."
+                )
+            }
+        ), 400
 
-    ordem, erro = update_production_order_status(order_id, novo_status)
-    if erro:
-        codigo = 404 if "não encontrada" in erro else 500
-        return jsonify({"erro": erro}), codigo
+    order, error = update_production_order_status(order_id, new_status)
+    if error:
+        err_lower = error.lower()
+        status_code = 404 if "not found" in err_lower else 400 if "invalid" in err_lower else 500
+        return jsonify({"error": error}), status_code
 
-    resposta = {"mensagem": f"OP {order_id} atualizada para {novo_status}.", "ordem": ordem}
+    effective_status = order.get("status", new_status)
+    response_body = {
+        "message": f"Order {order_id} updated to {effective_status}.",
+        "order": order,
+    }
 
-    if novo_status == "COMPLETED":
-        baixa, erro_baixa = process_expedition_and_deduct_stock()
-        resposta["expedicao"] = baixa if not erro_baixa else {"aviso": erro_baixa}
+    if effective_status == "COMPLETED":
+        expedition, exp_error = process_expedition_and_deduct_stock()
+        response_body["expedition"] = (
+            expedition if not exp_error else {"warning": exp_error}
+        )
 
-    return jsonify(resposta), 200
+    return jsonify(response_body), 200
 
 
-@app.route('/api/v1/mes/inventory', methods=['GET'])
+@app.route("/api/v1/mes/inventory", methods=["GET"])
 def api_get_inventory():
-    """Consulta o saldo atual de insumos e itens expedidos."""
-    itens = get_inventory_stock()
-    return jsonify({"total_itens": len(itens), "estoque": itens}), 200
+    """Return current balances of raw materials and expedited items."""
+    items = get_inventory_stock()
+    return jsonify({"total_items": len(items), "inventory": items}), 200
 
 
-@app.route('/api/v1/mes/expedition', methods=['POST'])
+@app.route("/api/v1/mes/expedition", methods=["POST"])
 def api_expedition():
-    """Executa baixa de insumo e envia alocação StorageId: 2 para o Gestor de Stock."""
-    dados = request.get_json(silent=True) or {}
-    item_code = dados.get("item_code", "RAW_MAT_A")
-    position = dados.get("position", 1)
-    item_name = dados.get("item", "Caixa_Produzida")
+    """Deduct raw material and send StorageId: 2 allocation to Stock Manager."""
+    payload = request.get_json(silent=True) or {}
+    item_code = payload.get("item_code", "MAT-RAW-01")
+    position = payload.get("position", 1)
+    item_name = payload.get("item_name") or payload.get("item", "Produced_Box")
 
-    resultado, erro = process_expedition_and_deduct_stock(
+    result, error = process_expedition_and_deduct_stock(
         item_code=item_code,
         position=position,
-        item_name=item_name
+        item_name=item_name,
     )
-    if erro:
-        return jsonify({"erro": erro}), 400
-    return jsonify({"mensagem": "Expedição processada com sucesso.", "detalhes": resultado}), 200
+    if error:
+        return jsonify({"error": error}), 400
+    return jsonify({"message": "Expedition processed successfully.", "details": result}), 200
 
 
 # ==========================================
-# INICIALIZAÇÃO DO SERVIDOR
+# SERVER ENTRYPOINT
 # ==========================================
-if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True)
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "5000"))
+    debug_mode = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
+    app.run(host="0.0.0.0", port=port, debug=debug_mode, threaded=True)

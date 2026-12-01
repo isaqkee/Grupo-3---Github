@@ -1,189 +1,285 @@
+import logging
 import os
+from datetime import datetime, timedelta, timezone
+
 import requests
 from dotenv import load_dotenv
-from supabase import create_client, Client
-from datetime import datetime, timezone, timedelta
+from supabase import Client, create_client
 
-# Carrega as variáveis do ficheiro .env
 load_dotenv()
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logger = logging.getLogger(__name__)
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
 
-# Inicializa o cliente Supabase (Comunicação via HTTPS / Porta 443 - Imune a bloqueios)
-try:
-    supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
-except Exception as e:
-    print(f"❌ Erro ao inicializar o Supabase: {e}")
-    supabase = None
+VALID_ORDER_STATUSES = {"PENDING", "IN_PROGRESS", "COMPLETED", "CANCELLED", "FAILED"}
+VALID_MACHINE_STATES = {"STOPPED", "RUNNING", "PAUSED", "EMERGENCY", "ALARM"}
+VALID_PIECE_STATUSES = {"RAW_MATERIAL", "IN_PROCESSING", "INSPECTED_OK", "INSPECTED_NOK", "EXPEDITED"}
 
+STATUS_ALIASES = {
+    "ACTIVE": "IN_PROGRESS",
+    "RUNNING": "IN_PROGRESS",
+}
+
+supabase: Client | None = None
+if SUPABASE_URL and SUPABASE_KEY:
+    try:
+        supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+    except Exception as exc:
+        logger.error("Failed to initialize Supabase client: %s", exc)
+else:
+    logger.warning("SUPABASE_URL or SUPABASE_KEY is missing from environment variables.")
+
+
+def _normalize_order_status(status: str) -> str:
+    upper = str(status or "").strip().upper()
+    return STATUS_ALIASES.get(upper, upper)
+
+
+def _normalize_machine_state(raw_state, motor_on: bool, emergency: bool) -> str:
+    if emergency:
+        return "EMERGENCY"
+    if raw_state:
+        upper = str(raw_state).strip().upper()
+        if upper in VALID_MACHINE_STATES:
+            return upper
+        if upper in {"OK", "ACTIVE"}:
+            return "RUNNING" if motor_on else "STOPPED"
+        if upper in {"FAULT", "ERROR"}:
+            return "ALARM"
+    return "RUNNING" if motor_on else "STOPPED"
+
+
+def _normalize_inspection(raw_result) -> tuple[str, str]:
+    upper = str(raw_result or "PENDING").strip().upper()
+    if upper in {"OK", "INSPECTED_OK", "PASS", "PASSED"}:
+        return "OK", "INSPECTED_OK"
+    if upper in {"NOK", "INSPECTED_NOK", "FAIL", "FAILED", "REJECTED"}:
+        return "NOK", "INSPECTED_NOK"
+    return "PENDING", "IN_PROCESSING"
+
+
+# ==========================================
+# OEE & PRODUCTION ORDERS
+# ==========================================
 
 def get_latest_oee_metrics():
-    """Lê os dados de OEE via pedido web seguro."""
+    """Return the most recent OEE record from oee_metrics_hourly."""
     if not supabase:
         return None
     try:
-        response = supabase.table('oee_metrics').select('*').order('id', desc=True).limit(1).execute()
-        if response.data:
-            return response.data[0]
-        return None
-    except Exception as e:
-        print(f"❌ Erro ao buscar OEE: {e}")
+        response = (
+            supabase.table("oee_metrics_hourly")
+            .select("*")
+            .order("timestamp", desc=True)
+            .limit(1)
+            .execute()
+        )
+        return response.data[0] if response.data else None
+    except Exception as exc:
+        logger.error("Error fetching latest OEE metrics: %s", exc)
         return None
 
 
 def get_active_production_orders():
-    """Lê as ordens de produção ativas (ACTIVE ou RUNNING)."""
+    """Return all production orders currently IN_PROGRESS."""
     if not supabase:
         return []
     try:
         response = (
-            supabase.table('production_orders')
-            .select('*')
-            .in_('status', ['ACTIVE', 'RUNNING'])
+            supabase.table("production_orders")
+            .select("*")
+            .eq("status", "IN_PROGRESS")
+            .order("created_at", desc=False)
             .execute()
         )
-        return response.data
-    except Exception as e:
-        print(f"❌ Erro ao buscar ordens: {e}")
+        return response.data or []
+    except Exception as exc:
+        logger.error("Error fetching active production orders: %s", exc)
         return []
 
 
-def update_piece_status(qr_code, estacao, status):
-    """Atualiza o estado de uma peça. Se a peça não existir, cria uma nova."""
+def create_production_order(product_type, quantity_requested=10, order_id=None):
+    """Create a new Production Order with initial status PENDING."""
     if not supabase:
-        return False
+        return None, "Supabase client not initialized"
     try:
-        verificacao = supabase.table('pieces').select('id').eq('qr_code', qr_code).execute()
+        qty = int(quantity_requested)
+        if qty <= 0:
+            return None, "quantity_requested must be greater than zero"
 
-        if verificacao.data:
-            response = supabase.table('pieces').update({
-                "estacao": estacao,
-                "status": status
-            }).eq('qr_code', qr_code).execute()
-        else:
-            response = supabase.table('pieces').insert({
-                "qr_code": qr_code,
-                "estacao": estacao,
-                "status": status
-            }).execute()
+        new_order = {
+            "product_type": str(product_type),
+            "quantity_requested": qty,
+            "quantity_produced": 0,
+            "quantity_defective": 0,
+            "status": "PENDING",
+        }
+        if order_id:
+            new_order["id"] = str(order_id)
 
-        return len(response.data) > 0
-    except Exception as e:
-        print(f"❌ Erro ao atualizar/inserir peça: {e}")
-        return False
+        response = supabase.table("production_orders").insert(new_order).execute()
+        return response.data[0], None
+    except Exception as exc:
+        logger.error("Error creating production order: %s", exc)
+        return None, str(exc)
 
 
-def increment_active_order():
-    """Procura a ordem de produção ativa (ACTIVE ou RUNNING) e soma +1 à quantidade produzida."""
+def update_production_order_status(order_id, new_status):
+    """Update the status of a production order (PENDING -> IN_PROGRESS -> COMPLETED)."""
     if not supabase:
-        return False
+        return None, "Supabase client not initialized"
+
+    normalized_status = _normalize_order_status(new_status)
+    if normalized_status not in VALID_ORDER_STATUSES:
+        return None, f"Invalid status '{new_status}'. Allowed: {sorted(VALID_ORDER_STATUSES)}"
+
     try:
+        now_utc = datetime.now(timezone.utc).isoformat()
+        update_fields = {"status": normalized_status}
+
+        if normalized_status == "IN_PROGRESS":
+            update_fields["start_time"] = now_utc
+        elif normalized_status in {"COMPLETED", "CANCELLED", "FAILED"}:
+            update_fields["end_time"] = now_utc
+
         response = (
-            supabase.table('production_orders')
-            .select('*')
-            .in_('status', ['ACTIVE', 'RUNNING'])
+            supabase.table("production_orders")
+            .update(update_fields)
+            .eq("id", order_id)
             .execute()
         )
-
         if not response.data:
-            print("Nenhuma ordem ativa encontrada para atualizar.")
+            return None, "Production order not found"
+        return response.data[0], None
+    except Exception as exc:
+        logger.error("Error updating production order status: %s", exc)
+        return None, str(exc)
+
+
+def increment_active_order(defective=False):
+    """Increment quantity_produced (and optionally quantity_defective) on the active order."""
+    if not supabase:
+        return False
+    try:
+        response = (
+            supabase.table("production_orders")
+            .select("*")
+            .eq("status", "IN_PROGRESS")
+            .order("created_at", desc=False)
+            .limit(1)
+            .execute()
+        )
+        if not response.data:
+            logger.info("No active production order found to increment.")
             return False
 
-        ordem_ativa = response.data[0]
-        id_ordem = ordem_ativa['id']
-        qtd_atual = ordem_ativa.get('quantidade_produzida', 0)
-        nova_qtd = qtd_atual + 1
-
-        update_resp = supabase.table('production_orders').update({
-            "quantidade_produzida": nova_qtd
-        }).eq('id', id_ordem).execute()
-
-        return len(update_resp.data) > 0
-    except Exception as e:
-        print(f"❌ Erro ao atualizar ordem de produção: {e}")
-        return False
-
-
-def insert_telemetry_log(payload):
-    """Persiste o envelope JSON de telemetria (G1) em telemetry_logs com timestamp UTC."""
-    if not supabase:
-        return False
-    try:
-        motor_ligado = payload.get("motorLigado", payload.get("motorEsteira1", False))
-        emergencia = payload.get("emergencia", payload.get("emergenciaEstoque", False))
-
-        status = payload.get("status")
-        if status is None and "statusEstoqueOk" in payload:
-            status = "OK" if payload["statusEstoqueOk"] else "FAULT"
-
-        registro = {
-            "timestamp": payload.get("timestamp") or datetime.now(timezone.utc).isoformat(),
-            "estacao": payload.get("estacao", "Estoque"),
-            "status": status or "RUNNING",
-            "motor_ligado": bool(motor_ligado),
-            "peca_atual": payload.get("pecaAtual", payload.get("peca_atual")),
-            "pos_estoque": payload.get("posEstoque", payload.get("pos_estoque")),
-            "garra_fechada": bool(payload.get("garraFechada", payload.get("garra_fechada", False))),
-            "emergencia": bool(emergencia),
-            "raw_payload": payload
+        active_order = response.data[0]
+        update_fields = {
+            "quantity_produced": active_order.get("quantity_produced", 0) + 1
         }
+        if defective:
+            update_fields["quantity_defective"] = active_order.get("quantity_defective", 0) + 1
 
-        response = supabase.table("telemetry_logs").insert(registro).execute()
-        return len(response.data) > 0
-    except Exception as e:
-        print(f"❌ Erro ao gravar telemetria: {e}")
-        return False
-
-
-def get_telemetry_history(minutes=60, limit=100, offset=0):
-    """Busca o histórico de telemetria dentro da janela solicitada com paginação."""
-    if not supabase:
-        return []
-    try:
-        limite_tempo = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
-        response = (
-            supabase.table("telemetry_logs")
-            .select("*")
-            .gte("timestamp", limite_tempo)
-            .order("timestamp", desc=True)
-            .range(offset, offset + limit - 1)
+        update_resp = (
+            supabase.table("production_orders")
+            .update(update_fields)
+            .eq("id", active_order["id"])
             .execute()
         )
-        return response.data
-    except Exception as e:
-        print(f"❌ Erro ao buscar histórico de telemetria: {e}")
-        return []
+        return len(update_resp.data) > 0
+    except Exception as exc:
+        logger.error("Error incrementing active production order: %s", exc)
+        return False
+
+
+# ==========================================
+# TRACEABILITY & TELEMETRY
+# ==========================================
+
+def update_piece_status(qr_code, station, status):
+    """Update the latest traceability record for a qr_code, or insert a new one."""
+    if not supabase:
+        return False
+
+    normalized_status = str(status or "IN_PROCESSING").strip().upper()
+    if normalized_status not in VALID_PIECE_STATUSES:
+        normalized_status = "IN_PROCESSING"
+
+    try:
+        existing = (
+            supabase.table("pieces_traceability")
+            .select("id")
+            .eq("qr_code", qr_code)
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
+            response = (
+                supabase.table("pieces_traceability")
+                .update({"current_station": station, "status": normalized_status})
+                .eq("id", existing.data[0]["id"])
+                .execute()
+            )
+        else:
+            response = (
+                supabase.table("pieces_traceability")
+                .insert(
+                    {
+                        "qr_code": qr_code,
+                        "current_station": station,
+                        "status": normalized_status,
+                    }
+                )
+                .execute()
+            )
+        return len(response.data) > 0
+    except Exception as exc:
+        logger.error("Error updating/inserting piece status: %s", exc)
+        return False
 
 
 def insert_piece_traceability(payload):
-    """Grava evento de inspeção do cobot garantindo unicidade por correlation_id."""
+    """Insert a cobot/vision inspection event enforcing uniqueness on correlation_id."""
     if not supabase:
-        return "ERROR", "Supabase não inicializado"
+        return "ERROR", "Supabase client not initialized"
     try:
-        agora_utc = datetime.now(timezone.utc).isoformat()
-        registro = {
-            "correlation_id": payload["correlation_id"],
-            "qr_code": payload.get("qrCode") or payload.get("qr_code"),
-            "estacao": payload.get("estacao", "Montagem"),
-            "resultado": payload["resultado"],
-            "pontuacao_qualidade": payload.get("pontuacaoQualidade", payload.get("pontuacao_qualidade")),
-            "entrada_em": payload.get("entrada_em", agora_utc),
-            "saida_em": payload.get("saida_em", agora_utc)
+        now_utc = datetime.now(timezone.utc).isoformat()
+        raw_result = payload.get("inspection_result", payload.get("resultado", "PENDING"))
+        inspection_result, piece_status = _normalize_inspection(raw_result)
+
+        record = {
+            "correlation_id": payload.get("correlation_id") or payload.get("correlationId"),
+            "qr_code": payload.get("qr_code") or payload.get("qrCode"),
+            "order_id": payload.get("order_id") or payload.get("orderId"),
+            "current_station": payload.get("current_station")
+            or payload.get("station")
+            or payload.get("estacao", "ASSEMBLY_STATION"),
+            "inspection_result": inspection_result,
+            "quality_score": payload.get(
+                "quality_score",
+                payload.get("pontuacaoQualidade", payload.get("pontuacao_qualidade")),
+            ),
+            "status": piece_status,
+            "entry_time": payload.get("entry_time", payload.get("entrada_em", now_utc)),
+            "exit_time": payload.get("exit_time", payload.get("saida_em", now_utc)),
         }
 
-        response = supabase.table("pieces_traceability").insert(registro).execute()
+        response = supabase.table("pieces_traceability").insert(record).execute()
         return "OK", response.data[0]
-    except Exception as e:
-        erro_texto = str(e)
-        if "23505" in erro_texto or "duplicate key" in erro_texto.lower():
-            return "DUPLICATE", "correlation_id já registado"
-        print(f"❌ Erro ao gravar rastreabilidade: {e}")
-        return "ERROR", erro_texto
+    except Exception as exc:
+        err_msg = str(exc)
+        if "23505" in err_msg or "duplicate key" in err_msg.lower():
+            return "DUPLICATE", "correlation_id already registered"
+        logger.error("Error inserting piece traceability: %s", exc)
+        return "ERROR", err_msg
 
 
 def get_traceability_by_qrcode(qr_code):
-    """Retorna todos os eventos de inspeção vinculados a um qrCode."""
+    """Return all traceability events associated with a qr_code."""
     if not supabase:
         return []
     try:
@@ -194,254 +290,314 @@ def get_traceability_by_qrcode(qr_code):
             .order("created_at", desc=True)
             .execute()
         )
-        return response.data
-    except Exception as e:
-        print(f"❌ Erro ao consultar rastreabilidade: {e}")
+        return response.data or []
+    except Exception as exc:
+        logger.error("Error querying traceability by QR code: %s", exc)
+        return []
+
+
+def insert_telemetry_log(payload):
+    """Persist PLC telemetry JSON envelope into telemetry_logs with UTC timestamp."""
+    if not supabase:
+        return False
+    try:
+        motor_on = bool(
+            payload.get(
+                "motor_on",
+                payload.get("motorLigado", payload.get("motorEsteira1", False)),
+            )
+        )
+        emergency = bool(
+            payload.get(
+                "emergency_pressed",
+                payload.get("emergencia", payload.get("emergenciaEstoque", False)),
+            )
+        )
+
+        raw_state = payload.get("machine_state", payload.get("status"))
+        if raw_state is None and "statusEstoqueOk" in payload:
+            raw_state = "OK" if payload["statusEstoqueOk"] else "FAULT"
+
+        machine_state = _normalize_machine_state(raw_state, motor_on, emergency)
+
+        record = {
+            "timestamp": payload.get("timestamp") or datetime.now(timezone.utc).isoformat(),
+            "station": payload.get("station", payload.get("estacao", "STOCK_STATION")),
+            "machine_state": machine_state,
+            "motor_on": motor_on,
+            "belt_speed": float(payload.get("belt_speed", payload.get("velocidadeEsteira", 0.0))),
+            "current_piece": payload.get("current_piece", payload.get("pecaAtual", payload.get("peca_atual"))),
+            "stock_position": payload.get("stock_position", payload.get("posEstoque", payload.get("pos_estoque"))),
+            "gripper_closed": bool(
+                payload.get("gripper_closed", payload.get("garraFechada", payload.get("garra_fechada", False)))
+            ),
+            "start_button_pressed": bool(payload.get("start_button_pressed", False)),
+            "stop_button_pressed": bool(payload.get("stop_button_pressed", False)),
+            "emergency_pressed": emergency,
+            "reset_pressed": bool(payload.get("reset_pressed", False)),
+            "raw_payload": payload,
+        }
+
+        response = supabase.table("telemetry_logs").insert(record).execute()
+        return len(response.data) > 0
+    except Exception as exc:
+        logger.error("Error inserting telemetry log: %s", exc)
+        return False
+
+
+def get_telemetry_history(minutes=60, limit=100, offset=0):
+    """Fetch paginated telemetry history within the requested time window."""
+    if not supabase:
+        return []
+    try:
+        safe_minutes = max(1, int(minutes))
+        safe_limit = max(1, min(int(limit), 1000))
+        safe_offset = max(0, int(offset))
+
+        time_threshold = (datetime.now(timezone.utc) - timedelta(minutes=safe_minutes)).isoformat()
+        response = (
+            supabase.table("telemetry_logs")
+            .select("*")
+            .gte("timestamp", time_threshold)
+            .order("timestamp", desc=True)
+            .range(safe_offset, safe_offset + safe_limit - 1)
+            .execute()
+        )
+        return response.data or []
+    except Exception as exc:
+        logger.error("Error fetching telemetry history: %s", exc)
         return []
 
 
 # ==========================================
-# SPRINT 3 - MOTOR DE OEE, OPS E STOCK
+# OEE ENGINE & INVENTORY EXPEDITION
 # ==========================================
 
 def calculate_oee_window(window_minutes=5, persist=False):
     """
-    Calcula OEE = Disponibilidade x Performance x Qualidade
-    na janela deslizante a partir de telemetry_logs e pieces_traceability.
+    Calculate OEE = Availability x Performance x Quality
+    over a rolling window using telemetry_logs and pieces_traceability.
     """
-    agora = datetime.now(timezone.utc)
-    inicio_janela = agora - timedelta(minutes=window_minutes)
-    iso_inicio = inicio_janela.isoformat()
-    iso_agora = agora.isoformat()
-
-    cadencia_nominal = float(os.environ.get("OEE_NOMINAL_CADENCE_PER_MIN", "1.0"))
-
     if not supabase:
         return None
+
+    safe_window = max(1, int(window_minutes))
+    now_utc = datetime.now(timezone.utc)
+    window_start = now_utc - timedelta(minutes=safe_window)
+    iso_start = window_start.isoformat()
+    iso_now = now_utc.isoformat()
+
+    nominal_cadence = float(os.environ.get("OEE_NOMINAL_CADENCE_PER_MIN", "1.0"))
 
     try:
         tel_resp = (
             supabase.table("telemetry_logs")
-            .select("motor_ligado, emergencia, status")
-            .gte("timestamp", iso_inicio)
+            .select("motor_on, emergency_pressed, machine_state")
+            .gte("timestamp", iso_start)
             .execute()
         )
-        telemetria = tel_resp.data or []
-        total_leituras = len(telemetria)
+        telemetry_rows = tel_resp.data or []
+        total_readings = len(telemetry_rows)
 
-        if total_leituras > 0:
-            leituras_operando = sum(
-                1 for row in telemetria
-                if row.get("motor_ligado") and not row.get("emergencia")
+        if total_readings > 0:
+            running_readings = sum(
+                1
+                for row in telemetry_rows
+                if (row.get("motor_on") or row.get("machine_state") == "RUNNING")
+                and not row.get("emergency_pressed")
             )
-            disp_ratio = leituras_operando / total_leituras
+            availability_ratio = running_readings / total_readings
         else:
-            disp_ratio = 0.0
+            availability_ratio = 0.0
 
         trace_resp = (
             supabase.table("pieces_traceability")
-            .select("resultado")
-            .gte("created_at", iso_inicio)
+            .select("inspection_result, status")
+            .gte("created_at", iso_start)
+            .in_("inspection_result", ["OK", "NOK"])
             .execute()
         )
-        inspecoes = trace_resp.data or []
-        total_inspecionado = len(inspecoes)
-        pecas_ok = sum(
-            1 for row in inspecoes
-            if str(row.get("resultado", "")).upper() == "INSPECTED_OK"
+        inspections = trace_resp.data or []
+        total_inspected = len(inspections)
+        good_pieces = sum(1 for row in inspections if row.get("inspection_result") == "OK")
+        defective_pieces = sum(1 for row in inspections if row.get("inspection_result") == "NOK")
+
+        quality_ratio = (good_pieces / total_inspected) if total_inspected > 0 else 0.0
+
+        operating_minutes = safe_window * availability_ratio
+        theoretical_pieces = operating_minutes * nominal_cadence
+        performance_ratio = (
+            min(1.0, total_inspected / theoretical_pieces) if theoretical_pieces > 0 else 0.0
         )
 
-        qual_ratio = (pecas_ok / total_inspecionado) if total_inspecionado > 0 else 0.0
+        oee_ratio = availability_ratio * performance_ratio * quality_ratio
 
-        tempo_operando_min = window_minutes * disp_ratio
-        pecas_teoricas = tempo_operando_min * cadencia_nominal
-        perf_ratio = min(1.0, total_inspecionado / pecas_teoricas) if pecas_teoricas > 0 else 0.0
-
-        oee_ratio = disp_ratio * perf_ratio * qual_ratio
-
-        disponibilidade_pct = round(disp_ratio * 100, 2)
-        performance_pct = round(perf_ratio * 100, 2)
-        qualidade_pct = round(qual_ratio * 100, 2)
+        availability_pct = round(availability_ratio * 100, 2)
+        performance_pct = round(performance_ratio * 100, 2)
+        quality_pct = round(quality_ratio * 100, 2)
         oee_pct = round(oee_ratio * 100, 2)
 
         if persist:
-            supabase.table("oee_metrics_hourly").insert({
-                "janela_inicio": iso_inicio,
-                "janela_fim": iso_agora,
-                "disponibilidade": disponibilidade_pct,
-                "desempenho": performance_pct,
-                "qualidade": qualidade_pct,
-                "oee": oee_pct,
-                "pecas_produzidas": total_inspecionado,
-                "pecas_ok": pecas_ok,
-                "pecas_totais": total_inspecionado
-            }).execute()
+            supabase.table("oee_metrics_hourly").insert(
+                {
+                    "timestamp": iso_now,
+                    "window_start": iso_start,
+                    "window_end": iso_now,
+                    "availability": availability_pct,
+                    "performance": performance_pct,
+                    "quality": quality_pct,
+                    "oee_score": oee_pct,
+                    "total_produced": total_inspected,
+                    "good_produced": good_pieces,
+                    "defective_produced": defective_pieces,
+                }
+            ).execute()
 
         return {
-            "timestamp": iso_agora,
-            "disponibilidade": disponibilidade_pct,
+            "timestamp": iso_now,
+            "availability": availability_pct,
             "performance": performance_pct,
-            "qualidade": qualidade_pct,
+            "quality": quality_pct,
             "oee": oee_pct,
-            "janela": f"{window_minutes}m",
-            "detalhes": {
-                "leituras_telemetria": total_leituras,
-                "pecas_inspecionadas": total_inspecionado,
-                "pecas_ok": pecas_ok,
-                "cadencia_nominal_por_min": cadencia_nominal
-            }
+            "window": f"{safe_window}m",
+            "details": {
+                "telemetry_readings": total_readings,
+                "pieces_inspected": total_inspected,
+                "good_pieces": good_pieces,
+                "defective_pieces": defective_pieces,
+                "nominal_cadence_per_min": nominal_cadence,
+            },
         }
-    except Exception as e:
-        print(f"❌ Erro ao calcular OEE: {e}")
+    except Exception as exc:
+        logger.error("Error calculating OEE: %s", exc)
         return None
 
 
-def create_production_order(produto, quantidade_meta=10):
-    """Abre uma nova Ordem de Produção com estado inicial PENDING."""
-    if not supabase:
-        return None, "Supabase não inicializado"
-    try:
-        nova_op = {
-            "produto": produto,
-            "quantidade_pedida": int(quantidade_meta),
-            "quantidade_produzida": 0,
-            "status": "PENDING"
-        }
-        response = supabase.table("production_orders").insert(nova_op).execute()
-        return response.data[0], None
-    except Exception as e:
-        print(f"❌ Erro ao criar OP: {e}")
-        return None, str(e)
-
-
-def update_production_order_status(order_id, novo_status):
-    """Atualiza o estado de uma OP (PENDING -> RUNNING -> COMPLETED)."""
-    if not supabase:
-        return None, "Supabase não inicializado"
-    try:
-        response = (
-            supabase.table("production_orders")
-            .update({"status": novo_status})
-            .eq("id", order_id)
-            .execute()
-        )
-        if not response.data:
-            return None, "Ordem de produção não encontrada"
-        return response.data[0], None
-    except Exception as e:
-        print(f"❌ Erro ao atualizar estado da OP: {e}")
-        return None, str(e)
-
-
 def get_inventory_stock():
-    """Retorna todos os itens e saldos atuais de inventory_stock."""
+    """Return all inventory items and current balances from inventory_stock."""
     if not supabase:
         return []
     try:
-        response = supabase.table("inventory_stock").select("*").order("id").execute()
-        return response.data
-    except Exception as e:
-        print(f"❌ Erro ao consultar stock: {e}")
+        response = supabase.table("inventory_stock").select("*").order("item_code").execute()
+        return response.data or []
+    except Exception as exc:
+        logger.error("Error querying inventory stock: %s", exc)
         return []
 
 
-def process_expedition_and_deduct_stock(item_code="RAW_MAT_A", position=1, item_name="Caixa_Produzida"):
+def process_expedition_and_deduct_stock(
+    item_code="MAT-RAW-01", position=1, item_name="Produced_Box"
+):
     """
-    1. Dá baixa de 1 unidade na matéria-prima em inventory_stock.
-    2. Regista/incrementa o item expedido no StorageId 2.
-    3. Envia POST /api/blocks ao Gestor de Stock local se STOCK_MANAGER_URL estiver definida.
+    1. Deduct 1 unit from raw material in inventory_stock.
+    2. Register/increment the expedited finished good under storage_id=2.
+    3. Send POST /api/blocks to the local Stock Manager if STOCK_MANAGER_URL is configured.
     """
     if not supabase:
-        return None, "Supabase não inicializado"
+        return None, "Supabase client not initialized"
 
     try:
-        busca = (
+        raw_lookup = (
             supabase.table("inventory_stock")
             .select("*")
             .eq("item_code", item_code)
             .execute()
         )
-        if not busca.data:
-            return None, f"Insumo '{item_code}' não encontrado em inventory_stock"
+        if not raw_lookup.data:
+            return None, f"Raw material '{item_code}' not found in inventory_stock"
 
-        insumo = busca.data[0]
-        saldo_atual = insumo.get("quantity", 0)
-        if saldo_atual <= 0:
-            return None, f"Saldo insuficiente para o insumo '{item_code}'"
+        raw_item = raw_lookup.data[0]
+        previous_qty = raw_item.get("quantity", 0)
+        if previous_qty <= 0:
+            return None, f"Insufficient balance for raw material '{item_code}'"
 
-        novo_saldo = saldo_atual - 1
-        agora_utc = datetime.now(timezone.utc).isoformat()
+        new_qty = previous_qty - 1
+        supabase.table("inventory_stock").update({"quantity": new_qty}).eq(
+            "id", raw_item["id"]
+        ).execute()
 
-        supabase.table("inventory_stock").update({
-            "quantity": novo_saldo,
-            "updated_at": agora_utc
-        }).eq("id", insumo["id"]).execute()
-
-        acabado_code = f"EXP_{item_name.upper()}"
-        busca_acabado = (
+        finished_code = f"EXP_{str(item_name).strip().upper().replace(' ', '_')}"
+        finished_lookup = (
             supabase.table("inventory_stock")
             .select("*")
-            .eq("item_code", acabado_code)
+            .eq("item_code", finished_code)
             .execute()
         )
-        if busca_acabado.data:
-            reg_acabado = busca_acabado.data[0]
-            supabase.table("inventory_stock").update({
-                "quantity": reg_acabado.get("quantity", 0) + 1,
-                "storage_id": 2,
-                "updated_at": agora_utc
-            }).eq("id", reg_acabado["id"]).execute()
+        if finished_lookup.data:
+            finished_item = finished_lookup.data[0]
+            supabase.table("inventory_stock").update(
+                {
+                    "quantity": finished_item.get("quantity", 0) + 1,
+                    "storage_id": 2,
+                }
+            ).eq("id", finished_item["id"]).execute()
         else:
-            supabase.table("inventory_stock").insert({
-                "item_code": acabado_code,
-                "descricao": f"Item expedido: {item_name}",
-                "quantity": 1,
-                "storage_id": 2,
-                "updated_at": agora_utc
-            }).execute()
+            supabase.table("inventory_stock").insert(
+                {
+                    "item_code": finished_code,
+                    "item_name": f"Expedited: {item_name}",
+                    "description": f"Expedited item registered via MES: {item_name}",
+                    "category": "FINISHED_GOOD",
+                    "quantity": 1,
+                    "min_quantity": 0,
+                    "unit": "UNIT",
+                    "storage_id": 2,
+                    "location": "EXPEDITION_STATION",
+                }
+            ).execute()
 
         payload_blocks = {
             "position": int(position),
             "StorageId": 2,
-            "item": item_name
+            "item": item_name,
         }
         stock_manager_url = os.environ.get("STOCK_MANAGER_URL")
-        status_bancada = "nao_configurado_no_ambiente"
+        bench_status = "not_configured_in_env"
 
         if stock_manager_url:
             try:
-                resp_local = requests.post(
+                local_resp = requests.post(
                     f"{stock_manager_url.rstrip('/')}/api/blocks",
                     json=payload_blocks,
-                    timeout=3
+                    timeout=3,
                 )
-                status_bancada = f"enviado_http_{resp_local.status_code}"
-            except Exception as err_local:
-                status_bancada = f"erro_conexao_local: {err_local}"
+                bench_status = f"sent_http_{local_resp.status_code}"
+            except Exception as local_err:
+                bench_status = f"local_connection_error: {local_err}"
 
         return {
-            "insumo_baixado": item_code,
-            "saldo_anterior": saldo_atual,
-            "saldo_atual": novo_saldo,
+            "deducted_item_code": item_code,
+            "previous_balance": previous_qty,
+            "current_balance": new_qty,
+            "expedited_item_code": finished_code,
             "payload_blocks": payload_blocks,
-            "gestor_estoque_local": status_bancada
+            "local_stock_manager": bench_status,
         }, None
-    except Exception as e:
-        print(f"❌ Erro na expedição/baixa de stock: {e}")
-        return None, str(e)
+    except Exception as exc:
+        logger.error("Error processing expedition/stock deduction: %s", exc)
+        return None, str(exc)
 
 
 # ==========================================
-# TESTE DE LIGAÇÃO
+# CONNECTION SELF-TEST
 # ==========================================
 
-if __name__ == '__main__':
-    print("======================================================================")
-    print("   TESTE DE CONEXÃO HTTPS SUPABASE - APLICAÇÃO WEB INDÚSTRIA 4.0")
-    print("======================================================================")
+if __name__ == "__main__":
+    print("=" * 70)
+    print("   SUPABASE HTTPS CONNECTION TEST - INDUSTRY 4.0 WEB APPLICATION")
+    print("=" * 70)
 
-    ordens = get_active_production_orders()
-    if ordens is not None:
-        print(f"✅ Conexão bem sucedida! Ordens ativas encontradas: {len(ordens)}")
-    else:
-        print("❌ Falha na conexão ou nenhuma ordem encontrada.")
+    if not supabase:
+        print("FAILED: Supabase client not initialized. Check SUPABASE_URL and SUPABASE_KEY.")
+        raise SystemExit(1)
+
+    try:
+        test_resp = supabase.table("production_orders").select("id, status").limit(5).execute()
+        active_orders = get_active_production_orders()
+        print(
+            f"OK: Connection succeeded! Sample orders: {len(test_resp.data or [])} | "
+            f"Active (IN_PROGRESS): {len(active_orders)}"
+        )
+    except Exception as exc:
+        print(f"FAILED: Could not query Supabase ({exc})")
+        raise SystemExit(1)
